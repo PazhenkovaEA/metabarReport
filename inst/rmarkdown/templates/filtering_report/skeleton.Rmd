@@ -1,0 +1,339 @@
+---
+title: "Metabarcoding filtering report for `r params$library` marker `r params$marker`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  library: "DIVJA235"
+  marker: "Deca01"
+  input_path: "/Users/elena/PycharmProjects/ngs_pipelines/DIVJA235"
+  pos_control_path: "/Users/elena/PycharmProjects/ngs_pipelines/pos_control.csv"
+  pos_control_db: "Decapoda"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(metabarReport)
+library(metabaR)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(reshape2)
+library(randomcoloR)
+library(plotly)
+library(tidyr)
+library(data.table)
+set.seed(47)
+```
+
+
+# Load and prepare the data
+
+Works correctly, if the PCR replicates are located on different PCR plates (most cases).
+
+```{r}
+ngsfilter_path <- file.path(params$input_path, "ngsfilters", paste0(params$library, ".ngsfilter"))
+reads_path <- file.path(params$input_path, paste(params$library, params$marker, "occurence_obi4db.csv", sep = "_"))
+motus_path <- file.path(params$input_path, paste(params$library, params$marker, "motus_obi4db.csv", sep = "_"))
+
+data <- obi4_to_metabar(ngsfilter_path, marker, reads_path, motus_path)
+
+```
+
+# Performance check
+
+Number of samples, reads, motus and taxa for which markers and tags could be identified and taxonomically assigned.
+
+```{r}
+show_stats(data)
+```
+
+Visualization of plate design and read count.
+
+```{r}
+ggpcrplate(data)
+```
+
+
+Number of reads and MOTUs per taxon in the whole library.
+
+```{r echo=F}
+data$motus %>% group_by(scientific_name) %>% summarize(Read_n = sum(count), occurence = n()) %>% arrange(desc(Read_n))
+```
+
+Visualization of the positive control composition.
+
+```{r echo=F}
+check_positive(data, params$pos_control_db, params$pos_control_path)
+```
+
+
+# Filtering
+
+## 1. Filter out non-target taxa and human (if applicable)
+
+```{r}
+# for each marker specifically
+```
+
+
+## 2. Filter out MOTUs, with relative abundance value lower than 0.03 (default)
+following Roblet et al.
+
+```{r}
+filtered_data <- tagjumpslayer(data, threshold = 0.03, method = "cut")
+```
+
+```{r}
+ggpcrplate(filtered_data)
+```
+
+## 3. Check and remove contaminants in negative controls.
+following Roblet et al.
+
+Contaslayer with "max" method considers a MOTU as a contaminant if its frequencies across the entire dataset are highest in at least one negative control.
+```{r}
+mbl <- contaslayer(filtered_data, control_types = c("pcr", "extraction", "sequencing"))
+length(which(mbl$motus$not_a_contaminant == FALSE))
+```
+
+```{r}
+clean_data <- subset_metabarlist(filtered_data, "motus", mbl$motus$not_a_contaminant)
+```
+
+### Check controls
+
+Boxplot of reads count by control type and samples.
+
+```{r}
+print(graph_controls(clean_data))
+```
+
+Number of reads in negative controls for each pcr plate
+
+```{r}
+control_names <- rownames(clean_data$pcrs[clean_data$pcrs$type=="control" & 
+                                         clean_data$pcrs$control_type!="positive",])
+control_plot <- data.frame("plate"=clean_data$pcrs[control_names, "plate_no"], 
+                      "sample"=gsub("s_", "", control_names),
+                      "nb_read"=rowSums(clean_data$reads[control_names, ]),
+                      "control_type"=clean_data$pcrs[control_names, "control_type"],
+                      stringsAsFactors = F)
+
+ggplot(control_plot, 
+       aes(x = sample, y=nb_read, fill=control_type)) +
+  geom_bar(stat="identity", na.rm = TRUE) +
+  facet_wrap(~plate, scale = "free_x") +
+  scale_y_continuous(expand = c(0,0), limits = c(0, max(control_plot$nb_read) + 1000)) +
+   geom_text(aes(label=nb_read), 
+             position=position_dodge(width=0.9), 
+             vjust=-0.25) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size=10, 
+                                   vjust = 0.5), 
+        plot.title = element_text(hjust = 0.5)) +
+  ggtitle("Distribution of control replicates read number for each pcr plate")
+```
+
+List of taxa in the negative controls
+
+```{r message=FALSE, warning=FALSE, echo=F}
+# This is old code from Grenoble, need to check
+blk_conta <- subset_metabarlist(clean_data, "pcrs", 
+                                clean_data$pcrs$type=="control" & 
+                                           clean_data$pcrs$control_type!="positive")
+
+clean_data$motus[,"in_blank"] <- FALSE
+clean_data$motus[colnames(blk_conta$reads),"in_blank"] <- TRUE
+
+out <- data.frame(cbind("taxid"=blk_conta$motus[colnames(blk_conta$reads), "taxid"], 
+                        t(blk_conta$reads)))
+
+out <- cbind("taxid"=out$taxid,
+      "total"=rowSums(mutate_all(out[, -which(colnames(out)=="taxid")], as.numeric)), 
+      out[,-1])
+
+taxmap <- unique(blk_conta$motus[colnames(blk_conta$reads),c("taxid", "scientific_name")])
+
+
+out["sequence_id"] <- rownames(out)
+
+conta <- merge(taxmap, out, by = "taxid")
+conta <- conta[order(-conta$total),]
+rownames(conta) <- NULL
+data.frame(conta["sequence_id"], conta[which(colnames(conta) != "sequence_id")])
+
+rm(blk_conta)
+rm(taxmap)
+rm(out)
+rm(conta)
+```
+
+
+## 4. Remove replicates with low number of reads (based on NEG)
+
+```{r}
+threshold_method = "maximum"
+threshold_filter <- graph_negative_threshold(clean_data, )
+```
+
+Plot is made for all the negative controls. The threshold filter =
+`r threshold_filter` reads (this is a `r threshold_method` read count among all the
+negative controls).
+
+
+```{r message=FALSE, warning=FALSE}
+
+clean_data1 <- subset_metabarlist(clean_data, "reads", rowSums(clean_data$reads)>threshold_filter)
+#rm(threshold_filter)
+```
+
+
+```{r}
+ggpcrplate(clean_data1)
+```
+
+## 5.Remove samples based on the number of replicates (<=50% replicates)
+
+```{r message=FALSE, warning=FALSE}
+clean_data1$pcrs$sample_name <- sapply(strsplit(clean_data1$pcrs$sample_id, "__"), "[",1)
+sample_stat <- table(clean_data1$pcrs[, "sample_name"]) #changed this - do filtering  for all samples and controls
+clean_data1 <- subset_metabarlist(clean_data1, "samples", sapply(strsplit(rownames(clean_data1$samples), "__"), "[",1) %in% names(sample_stat[sample_stat>2]))
+```
+
+## 6. Remove motus based on presence/absence in replicates (a motus must be present in >50% of the replicates)
+
+```{r message=T, warning=T}
+to_check_replicate <- clean_data1$reads
+
+to_check_replicate[to_check_replicate>0] <- 1
+
+check_mat <- do.call(rbind, lapply(gsub("__PP[1-8]", "", rownames(to_check_replicate)), function(sample_name){
+  submat <- to_check_replicate[grep(sample_name, rownames(to_check_replicate)), , drop = FALSE]
+  colMeans(submat == 1, na.rm = TRUE) > 0.5
+ 
+}))
+rownames(check_mat) <- rownames(to_check_replicate)
+
+
+to_check_replicate[!check_mat] <- 0
+ifelse(!any(colSums(to_check_replicate)==0), "no motus have been removed",
+       paste(length(colSums(to_check_replicate)[colSums(to_check_replicate)==0]), 
+             "motus have been removed"))
+clean_data1$reads[!check_mat] <- 0
+clean_data1 <- subset_metabarlist(clean_data1, "motus", colSums(clean_data1$reads)>0)
+clean_data1 <- subset_metabarlist(clean_data1, "pcrs", rowSums(clean_data1$reads)>0)
+```
+
+## 7. Remove sequences based on best identity
+
+MOTUs with sequence similarity to any sequence in the reference database below 0.95.
+
+```{r}
+clean_data1 <- subset_metabarlist(clean_data1, "motus", clean_data1$motus$obitag_bestid >= 0.95)
+```
+
+# Check filtering results
+
+```{r}
+show_stats(clean_data1)
+```
+
+### Visualization of the positive control composition.
+
+```{r echo=F}
+check_positive(clean_data1, params$pos_control_db, params$pos_control_path)
+```
+
+
+### Boxplot of reads count by control type and samples.
+
+```{r}
+print(graph_controls(clean_data1))
+```
+
+
+### Barplots with MOTUS' read count and proportions for all categories
+
+```{r fig.height=6, fig.width=8, echo=FALSE}
+result <- aggregate_pcrs(clean_data1)
+
+# make occurence plot
+sample_table <- result$reads
+sample_table <- sample_table[rowSums(sample_table) > 0,] # filter out empty rows if any
+# make unique MOTus names with scientific names 
+mapping <- setNames(result$motus$scientific_name, rownames(result$motus))
+
+colnames(sample_table) <- make.unique(
+  ifelse(is.na(mapping[colnames(sample_table)]),
+         colnames(sample_table),
+         mapping[colnames(sample_table)])
+)
+
+p <- graph_motu_distribution(sample_table, type ="read_count") # can be type = proportion
+p_plotly <- ggplotly(p)
+p_plotly
+```
+
+
+
+Aggregate replicate into sample by sum and transform to presence/absence
+matrix
+
+```{r }
+output_name <- file.path(params$input_path, paste(params$library, params$marker, sep = "_")) # save the result to the same directory as input
+
+result <- subset_metabarlist(result, "pcrs",result$pcrs$type=="sample") # keep only samples
+saveRDS(result, paste0(output_name, ".rds"))
+```
+
+
+```{r}
+table <- metabar_to_long_table(result)
+write.csv(table, paste0(output_name, ".csv")) # save as csv
+```
+
+
+### Descriptive statistics
+
+Calculated for biological samples only.
+
+```{r}
+replicates <- rownames(DIVJA235$pcrs[DIVJA235$pcrs$type=="sample",])
+samples <- unique(DIVJA235$pcrs[DIVJA235$pcrs$type=="sample","sample_id"])
+
+m <- data.frame("stat"=c("Total number of samples ", "Number of kept samples", 
+                    "Total number of replicates", "Number of kept replicates",
+                    "number of taxa", "number of motus", "min read count per sample",
+                    "mean read count per sample", "max read count per sample"),
+           "value"=c(length(samples),
+                     nrow(sample_table),
+                     length(replicates),
+                     length(rownames(clean_data1$reads)),
+                     length(unique(result$motus$scientific_name)),
+                     length(rownames(result$motus)),
+                     min(rowSums(sample_table)),
+                     round(mean(rowSums(sample_table))),
+                     max(rowSums(sample_table)))
+           )
+
+print(m)
+```
+
+### Motus in the final dataset
+
+```{r}
+
+sample_check <- result$reads>0
+
+p <- data.frame("MOTU ID" = result$motus$id,  "Taxa name" = result$motus$scientific_name, "Total number of reads" =colSums(result$reads),  "Number of samples" = colSums(sample_check), "sequence" = result$motus$sequence, row.names = NULL )
+DT::datatable(p,
+                rownames=FALSE,
+                extensions = 'Buttons',
+                options = list(dom = 'Bfrtip',
+                               buttons = c('excel', "csv"),
+                               autoWidth = TRUE,
+                               scrollX=400))
+```
+
+
